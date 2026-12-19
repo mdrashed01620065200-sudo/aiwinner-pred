@@ -61,19 +61,34 @@ async function football(env) {
   var comps = [], seen = {};
   ms.forEach(function (m) { if (!seen[m.competition.id]) { seen[m.competition.id] = 1; comps.push(m.competition.id); } });
   comps = comps.slice(0, 6); /* ফ্রি প্ল্যান: প্রতি মিনিটে ১০ রিকোয়েস্ট */
-  var tab = {};
+  var tab = {}, dbg = [];
   for (var c = 0; c < comps.length; c++) {
     var id = comps[c], rs = await fetch(FB + '/competitions/' + id + '/standings', { headers: hd });
-    if (!rs.ok) continue;
-    var js = await rs.json(), T = { HOME: {}, AWAY: {} }, sh = 0, sa = 0, ph = 0, pa = 0;
+    if (rs.status === 429) { await new Promise(function (r) { setTimeout(r, 7000); }); rs = await fetch(FB + '/competitions/' + id + '/standings', { headers: hd }); }
+    if (!rs.ok) { dbg.push(id + ':' + rs.status); continue; }
+    var js = await rs.json(), T = { HOME: {}, AWAY: {} }, sh = 0, sa = 0, ph = 0, pa = 0, tot = null;
     (js.standings || []).forEach(function (g) {
+      if (g.type === 'TOTAL' && !tot) tot = g;
       if (g.type !== 'HOME' && g.type !== 'AWAY') return;
       g.table.forEach(function (x) {
         T[g.type][x.team.id] = { pg: x.playedGames, gf: x.goalsFor, ga: x.goalsAgainst };
         if (g.type === 'HOME') { sh += x.goalsFor; ph += x.playedGames; } else { sa += x.goalsFor; pa += x.playedGames; }
       });
     });
-    if (ph > 0 && pa > 0) tab[id] = { T: T, lh: sh / ph, la: sa / pa };
+    if (ph > 0 && pa > 0) { tab[id] = { T: T, lh: sh / ph, la: sa / pa }; dbg.push(id + ':ok'); }
+    else if (tot) { /* HOME/AWAY টেবিল না থাকলে TOTAL থেকে আনুমানিক হিসাব */
+      var G = 0, P = 0;
+      tot.table.forEach(function (x) { G += x.goalsFor; P += x.playedGames; });
+      if (P > 0) {
+        var avg = G / P, lh2 = avg * 1.15, la2 = avg * 0.87;
+        tot.table.forEach(function (x) {
+          var o = { pg: x.playedGames, gf: x.goalsFor, ga: x.goalsAgainst };
+          T.HOME[x.team.id] = { pg: o.pg, gf: o.gf * 1.15, ga: o.ga * 0.87 };
+          T.AWAY[x.team.id] = { pg: o.pg, gf: o.gf * 0.87, ga: o.ga * 1.15 };
+        });
+        tab[id] = { T: T, lh: lh2, la: la2 }; dbg.push(id + ':total');
+      } else dbg.push(id + ':empty');
+    } else dbg.push(id + ':notable');
   }
   var out = [];
   ms.forEach(function (m) {
@@ -93,7 +108,7 @@ async function football(env) {
     }
     out.push(rec);
   });
-  return { matches: out };
+  return { matches: out, dbg: dbg };
 }
 
 /* ---------------- Cricket ---------------- */
@@ -136,7 +151,8 @@ export default {
     if (url.pathname !== '/predictions') return json({ ok: false, err: 'not found' }, 404);
     var cache = (typeof caches !== 'undefined' && caches.default) || null;
     var key = new Request(url.origin + '/predictions?h=' + Math.floor(Date.now() / 3600000));
-    if (cache) {
+    var fresh = url.searchParams.get('fresh') === '1';
+    if (cache && !fresh) {
       var hit = await cache.match(key);
       if (hit) { var b = await hit.text(); return new Response(b, { headers: Object.assign({ 'Content-Type': 'application/json;charset=utf-8' }, CORS) }); }
     }
@@ -144,7 +160,7 @@ export default {
     try { fb = await football(env); } catch (e) { fb = { err: 'Football ডাটা আনা যায়নি', matches: [] }; }
     try { cr = await cricket(env); } catch (e) { cr = { err: 'Cricket ডাটা আনা যায়নি', matches: [] }; }
     var body = JSON.stringify({ ok: true, at: Date.now(), football: fb, cricket: cr });
-    if (cache && (fb.matches.length || cr.matches.length)) {
+    if (cache && (fb.matches.length || cr.matches.length) && fb.matches.some(function (m) { return m.p; })) {
       ctx.waitUntil(cache.put(key, new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' } })));
     }
     return new Response(body, { headers: Object.assign({ 'Content-Type': 'application/json;charset=utf-8' }, CORS) });
